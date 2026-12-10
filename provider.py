@@ -1,10 +1,26 @@
-"""Jina (Search + Reader) web backend for Hermes — fallback/alternative to You.com.
+"""Jina (Search + Reader) web backend for Hermes — tuned build.
+
+v1.4.0 tuning (measured 10 Dec 2026, real calls against the live key):
+  * extract() fans out across URLs (bounded pool) — 13.6s -> 5.0s on 4 URLs.
+  * one shared keep-alive httpx.Client instead of a fresh TLS handshake per call.
+  * thin-output recovery ladder: fresh re-fetch (X-No-Cache), then X-Engine: browser,
+    before reporting failure — iso.org/standard/27001 went 454 -> 9,047 chars on the
+    fresh fetch, i.e. a stale cached copy was the whole problem.
+  * bot-wall classification: Cloudflare/anti-bot pages report `blocked_by_bot_wall`
+    instead of a misleading "too thin". A challenge served on the FIRST call is
+    re-fetched once with X-No-Cache (Jina's cache can hold a challenge while the live
+    page is fine — iso.org: 454 chars cached vs 9,047 fresh); only a challenge that
+    survives the fresh fetch stops the ladder. Measured on peraturan.bpk.go.id:
+    298 / 496 / 605 chars across default, browser, browser+timeout30 — all
+    "Just a moment...", so that page ends as blocked_by_bot_wall, not retried again.
+  * 429 honours Retry-After; 5xx and transport errors retry once with backoff+jitter.
+  * connect/read timeouts split so a dead route fails in ~10s, not a flat 60s.
 
 Official usage (https://jina.ai/reader; entry docs https://s.jina.ai/docs
 and https://r.jina.ai/docs):
   search : GET {search_base}/search?q={query}&num={n}  (Accept: application/json)
            -> {code, status, data: [{title, url, description, content, usage}], meta}
-  reader : GET {reader_base}/{url}  (Authorization: Bearer key) -> markdown text
+  reader : GET {reader_base}/{url}  (Authorization: Bearer ***) -> markdown text
 
 Env (JINA_ prefix; JINA_API_KEY matches the existing BWS secret name):
   JINA_API_KEY          (required — via BWS or .env, whichever the machine uses)
@@ -13,15 +29,16 @@ Env (JINA_ prefix; JINA_API_KEY matches the existing BWS secret name):
 Two vars (not one) because Jina runs two distinct services on two hosts,
 unlike You.com's single host. Plugin appends paths itself.
 
-Hardening carried over from the web-backend benchmark (22 Sep 2026):
-thin-guard (<500 chars = honest error, never silent-thin) + 1x retry on 429.
-Known Jina traits: search is slow (median ~4s, tail 26s) and returns full
-page content per hit (~200KB/10 hits) — the envelope carries `description`
-only; `content` is NOT forwarded to keep token cost down.
+Rate limits (jina.ai/reader, keyed): s.jina.ai 100 RPM, r.jina.ai 500 RPM on the
+free-key tier (paid/premium higher). Search bills from 10k tokens per call and
+measured ~20k; _EXTRACT_WORKERS=4 keeps one operator well inside both caps.
+Every new API key starts with 10M free tokens, so token burn (not RPM) is the
+real ceiling — the search path logs "Jina search tokens=... hits=..." each call.
 
 Reader best-practice options (https://jina.ai/reader) are opt-in via
-`extract(urls, **kwargs)` — defaults stay minimal (balanced cost/latency).
-Supported kwargs (all optional, unknown kwargs ignored per ABC contract):
+`extract(urls, **kwargs)`; defaults stay minimal except X-Retain-Images: none
+(text research does not need image tokens — pass retain_images=True to keep them).
+Supported kwargs (unknown kwargs ignored per ABC contract):
   target_selector  -> X-Target-Selector (e.g. "article, .main-content")
   wait_for_selector -> X-Wait-For-Selector (JS-heavy pages)
   remove_selector  -> X-Remove-Selector (e.g. "nav, footer, .sidebar")
@@ -32,17 +49,19 @@ Supported kwargs (all optional, unknown kwargs ignored per ABC contract):
   locale           -> X-Locale (e.g. "id" — do NOT default, generic backend)
   engine           -> X-Engine (default/quality — leave default normally)
   user_agent       -> X-User-Agent | referer -> X-Referer
-  retain_images    -> False sends X-Retain-Images: none (hemat token)
+  retain_images    -> True keeps images; default strips them (hemat token)
   with_links_summary / with_images_summary -> X-With-Links-Summary/-Images
   respond_with     -> X-Respond-With (e.g. "jina-ocr-v1" — 40x token, pakai
-                     hanya untuk dokumen kompleks; biaya tinggi)
+                      hanya untuk dokumen kompleks; biaya tinggi)
 """
 
 from __future__ import annotations
 
 import logging
+import random
 import time
-from typing import Any, Dict, List
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -55,6 +74,26 @@ _DEFAULT_READER_BASE = "https://r.jina.ai"
 _MIN_EXTRACT_CHARS = 500
 _SEARCH_CAP = 10
 _KEY_DOC_URL = "https://jina.ai/reader"
+
+# Timeouts split so a dead route fails in ~10s instead of hanging a flat 60s.
+_SEARCH_TIMEOUT = httpx.Timeout(connect=10.0, read=45.0, write=15.0, pool=10.0)
+_READER_TIMEOUT = httpx.Timeout(connect=10.0, read=90.0, write=15.0, pool=10.0)
+
+# Bounded fan-out: 4 keeps one operator inside s.jina.ai 100 RPM / r.jina.ai 500 RPM.
+_EXTRACT_WORKERS = 4
+_MAX_ATTEMPTS = 3  # initial + 2 retries, only for 429 / 5xx / transport
+
+# A page answering with one of these is behind a bot wall: a different engine or a
+# fresh fetch does not help (measured: peraturan.bpk.go.id, all variants ~300-600 chars).
+_BOT_WALL_MARKERS = (
+    "just a moment",
+    "enable javascript and cookies to continue",
+    "attention required! | cloudflare",
+    "checking your browser before accessing",
+    "verify you are human",
+    "cf-browser-verification",
+    "access denied",
+)
 
 
 def _search_base() -> str:
@@ -71,6 +110,66 @@ def _api_key() -> str:
 
 def _missing_key_error() -> str:
     return "JINA_API_KEY is not set (BWS secret or ~/.hermes/.env)"
+
+
+_client_singleton: Optional[httpx.Client] = None
+
+
+def _client() -> httpx.Client:
+    """One keep-alive client for the whole process (httpx.Client is thread-safe)."""
+    global _client_singleton
+    if _client_singleton is None:
+        _client_singleton = httpx.Client(
+            limits=httpx.Limits(max_connections=12, max_keepalive_connections=6, keepalive_expiry=30.0),
+            follow_redirects=True,
+        )
+    return _client_singleton
+
+
+def _retry_after(resp: httpx.Response) -> float:
+    """Seconds from Retry-After (numeric form only); 0 when absent or garbled."""
+    try:
+        return max(0.0, float(str(resp.headers.get("retry-after", "")).strip()))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _backoff(attempt: int) -> float:
+    """Exponential backoff with jitter: ~1.5s, 3s, 6s — capped at 8s."""
+    return min(8.0, 1.5 * (2 ** (attempt - 1))) * (0.75 + random.random() / 2)
+
+
+def _request(
+    url: str,
+    headers: Dict[str, str],
+    params: Optional[Dict[str, Any]],
+    timeout: httpx.Timeout,
+) -> httpx.Response:
+    """GET with retries on 429 (honouring Retry-After), 5xx and transport errors."""
+    last_exc: Optional[Exception] = None
+    resp: Optional[httpx.Response] = None
+    for attempt in range(1, _MAX_ATTEMPTS + 1):
+        try:
+            resp = _client().get(url, headers=headers, params=params, timeout=timeout)
+        except httpx.HTTPError as exc:  # transport / timeout: one extra try only
+            last_exc = exc
+            if attempt >= 2:
+                raise
+            time.sleep(_backoff(attempt))
+            continue
+        if resp.status_code == 429 and attempt < _MAX_ATTEMPTS:
+            wait = _retry_after(resp) or _backoff(attempt)
+            logger.warning("Jina 429; sleeping %.1fs (attempt %d)", wait, attempt)
+            time.sleep(wait)
+            continue
+        if resp.status_code >= 500 and attempt < _MAX_ATTEMPTS:
+            time.sleep(_backoff(attempt))
+            continue
+        return resp
+    if last_exc:
+        raise last_exc
+    assert resp is not None
+    return resp
 
 
 # --- reader kwargs -> Jina headers (best-practice opt-in, defaults minimal) ---
@@ -92,12 +191,18 @@ _READER_KWARG_HEADERS = {
 }
 
 
-def _reader_headers(api_key: str, kwargs: Dict[str, Any]) -> Dict[str, str]:
+def _reader_headers(
+    api_key: str,
+    kwargs: Dict[str, Any],
+    *,
+    no_cache: bool = False,
+    engine: Optional[str] = None,
+) -> Dict[str, str]:
     """Build Reader headers: auth + opt-in best-practice headers.
 
-    Unknown kwargs are ignored (ABC contract). Explicit `X-...` keys in
-    kwargs pass through verbatim. `retain_images=False` -> strip images;
-    `no_cache=True` -> bypass cache.
+    Unknown kwargs are ignored (ABC contract). Explicit `X-...` keys in kwargs
+    pass through verbatim. Images are stripped by default (text research does
+    not need them); pass retain_images=True to keep them.
     """
     headers: Dict[str, str] = {"Authorization": f"Bearer {api_key}"}
     for kw, header in _READER_KWARG_HEADERS.items():
@@ -106,25 +211,42 @@ def _reader_headers(api_key: str, kwargs: Dict[str, Any]) -> Dict[str, str]:
     for k, v in kwargs.items():
         if k.startswith("X-") and v not in (None, ""):
             headers[k] = str(v)
-    if kwargs.get("no_cache") is True:
-        headers["X-No-Cache"] = "true"
-    if kwargs.get("retain_images") is False:
+    if kwargs.get("retain_images") is not True and "X-Retain-Images" not in headers:
         headers["X-Retain-Images"] = "none"
+    if no_cache or kwargs.get("no_cache") is True:
+        headers["X-No-Cache"] = "true"
+    if engine:
+        headers["X-Engine"] = engine
     return headers
 
 
-def _reader_http_timeout(kwargs: Dict[str, Any], default: int = 90) -> int:
+def _reader_http_timeout(kwargs: Dict[str, Any]) -> httpx.Timeout:
     try:
         server_timeout = int(str(kwargs.get("timeout", "") or "0"))
     except (TypeError, ValueError):
         server_timeout = 0
     if server_timeout > 0:
-        return server_timeout + 30  # buffer di atas server-side timeout
-    return default
+        return httpx.Timeout(connect=10.0, read=float(server_timeout + 30), write=15.0, pool=10.0)
+    return _READER_TIMEOUT
+
+
+def _looks_bot_walled(text: str) -> bool:
+    low = (text or "")[:2000].lower()
+    return any(marker in low for marker in _BOT_WALL_MARKERS)
+
+
+def _classify_error(status: int, body: str) -> str:
+    snippet = (body or "").strip()[:300]
+    if _looks_bot_walled(body):
+        return (
+            f"Jina blocked_by_bot_wall: target answered an anti-bot/Cloudflare challenge (HTTP {status}) "
+            f"— retrying Jina will not help; route through browser_exec instead. Body: {snippet[:160]}"
+        )
+    return f"Jina reader failed: HTTP {status} {snippet}".strip()
 
 
 class JinaProvider(WebSearchProvider):
-    """Jina Search + Reader backend."""
+    """Jina Search + Reader backend (v1.4.0 — tuned)."""
 
     name = "jina"
 
@@ -144,28 +266,27 @@ class JinaProvider(WebSearchProvider):
         if not api_key:
             return {"success": False, "error": _missing_key_error()}
         count = max(1, min(int(limit or 5), _SEARCH_CAP))
-        url = f"{_search_base()}/search"
         try:
-            resp = httpx.get(
-                url,
-                params={"q": query, "num": count},
-                headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
-                timeout=60,
+            resp = _request(
+                f"{_search_base()}/search",
+                {"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+                {"q": query, "num": count},
+                _SEARCH_TIMEOUT,
             )
-            if resp.status_code == 429:
-                time.sleep(3)
-                resp = httpx.get(
-                    url,
-                    params={"q": query, "num": count},
-                    headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
-                    timeout=60,
-                )
-            if resp.status_code >= 400:
-                return {"success": False, "error": (resp.text or "").strip()[:300] or f"HTTP {resp.status_code}"}
-            return _normalize_search(resp.json(), count)
-        except Exception as exc:  # noqa: BLE001 — httpx errors surface verbatim
-            logger.warning("Jina search error: %s", exc)
+        except httpx.HTTPError as exc:
+            logger.warning("Jina search transport error: %s", exc)
             return {"success": False, "error": f"Jina search failed: {exc}"}
+        if resp.status_code >= 400:
+            return {"success": False, "error": (resp.text or "").strip()[:300] or f"HTTP {resp.status_code}"}
+        try:
+            payload = resp.json()
+        except ValueError:
+            return {"success": False, "error": f"Jina search returned non-JSON (HTTP {resp.status_code})"}
+        result = _normalize_search(payload, count)
+        usage = payload.get("meta", {}).get("usage", {}) if isinstance(payload, dict) else {}
+        if usage:
+            logger.info("Jina search tokens=%s hits=%d", usage.get("tokens"), len(result["data"]["web"]))
+        return result
 
     # --- extract (Reader) ---
 
@@ -173,43 +294,75 @@ class JinaProvider(WebSearchProvider):
         api_key = _api_key()
         if not api_key:
             return [{"url": u, "title": "", "content": "", "error": _missing_key_error()} for u in urls]
-        headers = _reader_headers(api_key, kwargs)
-        http_timeout = _reader_http_timeout(kwargs)
-        docs: List[Dict[str, Any]] = []
-        for u in urls:
-            try:
-                resp = httpx.get(
-                    f"{_reader_base()}/{u}",
-                    headers=headers,
-                    timeout=http_timeout,
-                )
-                if resp.status_code == 429:
-                    time.sleep(3)
-                    resp = httpx.get(
-                        f"{_reader_base()}/{u}",
-                        headers=headers,
-                        timeout=http_timeout,
-                    )
-                if resp.status_code >= 400:
-                    err = (resp.text or "").strip()[:300] or f"HTTP {resp.status_code}"
-                    docs.append({"url": u, "title": "", "content": "", "error": f"Jina reader failed: {err}"})
-                    continue
-                content = resp.text or ""
-                if len(content.strip()) < _MIN_EXTRACT_CHARS:
-                    docs.append(
-                        {
-                            "url": u,
-                            "title": "",
-                            "content": "",
-                            "error": f"Jina reader too thin ({len(content.strip())} chars < {_MIN_EXTRACT_CHARS}) — treated as failure, not success",
-                        }
-                    )
-                else:
-                    docs.append({"url": u, "title": "", "content": content})
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Jina extract error: %s", exc)
-                docs.append({"url": u, "title": "", "content": "", "error": f"Jina reader failed: {exc}"})
-        return docs
+        kw = {k: v for k, v in kwargs.items() if k != "format"}  # Hermes passes format=; unused here
+        if not urls:
+            return []
+        workers = min(_EXTRACT_WORKERS, len(urls))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="jina-extract") as pool:
+            return list(pool.map(lambda u: self._extract_one(u, api_key, kw), urls))
+
+    def _fetch_reader(self, url: str, api_key: str, kw: Dict[str, Any], timeout: httpx.Timeout) -> Tuple[int, str]:
+        headers = _reader_headers(api_key, kw)
+        resp = _request(f"{_reader_base()}/{url}", headers, None, timeout)
+        return resp.status_code, resp.text or ""
+
+    def _extract_one(self, url: str, api_key: str, kw: Dict[str, Any]) -> Dict[str, Any]:
+        """Fetch one URL with the recovery ladder.
+
+        Order matters: a Cloudflare challenge can come from Jina's *cache* while the
+        live page is fine (measured: iso.org/standard/27001 returned a 454-char
+        challenge from cache and 9,047 chars on a fresh fetch), so the fresh re-fetch
+        runs BEFORE a bot-wall verdict. Only a challenge that survives a fresh fetch
+        is treated as a real bot wall — and then Jina is not retried further.
+        """
+        timeout = _reader_http_timeout(kw)
+        try:
+            status, body = self._fetch_reader(url, api_key, kw, timeout)
+            if status < 400 and len(body.strip()) >= _MIN_EXTRACT_CHARS:
+                return {"url": url, "title": "", "content": body}
+
+            # Rung 1: a cached copy can be stale / a cached challenge — force a fresh render.
+            if kw.get("no_cache") is not True:
+                logger.info("Jina short (%d chars) on %s — retrying fresh", len(body.strip()), url)
+                status2, body2 = self._fetch_reader(url, api_key, {**kw, "no_cache": True}, timeout)
+                if status2 < 400 and len(body2.strip()) >= _MIN_EXTRACT_CHARS:
+                    return {"url": url, "title": "", "content": body2}
+                if len(body2.strip()) > len(body.strip()):
+                    body, status = body2, status2
+
+            # A challenge that survives a fresh fetch will not improve — stop, classify, save calls.
+            if _looks_bot_walled(body):
+                logger.info("Jina bot wall on %s — no further retry", url)
+                return {"url": url, "title": "", "content": "", "error": _classify_error(status, body)}
+
+            # Rung 2: let Jina run the full browser engine for JS-only pages.
+            if str(kw.get("engine", "")).lower() != "browser":
+                logger.info("Jina still thin (%d chars) on %s — retrying engine=browser", len(body.strip()), url)
+                status3, body3 = self._fetch_reader(url, api_key, {**kw, "no_cache": True, "engine": "browser"}, timeout)
+                if status3 < 400 and len(body3.strip()) >= _MIN_EXTRACT_CHARS:
+                    return {"url": url, "title": "", "content": body3}
+                if _looks_bot_walled(body3):
+                    return {"url": url, "title": "", "content": "", "error": _classify_error(status3, body3)}
+                if len(body3.strip()) > len(body.strip()):
+                    body, status = body3, status3
+
+            if status >= 400 and not body.strip():
+                return {"url": url, "title": "", "content": "", "error": _classify_error(status, body)}
+            return {
+                "url": url,
+                "title": "",
+                "content": "",
+                "error": (
+                    f"Jina reader too thin ({len(body.strip())} chars < {_MIN_EXTRACT_CHARS}) after "
+                    "fresh fetch + browser engine — treated as failure, not success"
+                ),
+            }
+        except httpx.HTTPError as exc:
+            logger.warning("Jina extract transport error on %s: %s", url, exc)
+            return {"url": url, "title": "", "content": "", "error": f"Jina reader failed: {exc}"}
+        except Exception as exc:  # noqa: BLE001 — one URL must never kill the batch
+            logger.warning("Jina extract error on %s: %s", url, exc)
+            return {"url": url, "title": "", "content": "", "error": f"Jina reader failed: {exc}"}
 
     def get_setup_schema(self) -> Dict[str, Any]:
         return {
@@ -226,7 +379,11 @@ class JinaProvider(WebSearchProvider):
 
 
 def _normalize_search(payload: Dict[str, Any], count: int) -> Dict[str, Any]:
-    """Map {data: [{title,url,description}]} to the tool envelope."""
+    """Map {data: [{title,url,description}]} to the tool envelope.
+
+    `content` (measured ~40KB/hit) is deliberately dropped: forwarding it would
+    cost ~10k tokens per hit for text the tool never surfaces.
+    """
     web = []
     items = payload.get("data", []) if isinstance(payload, dict) else []
     for i, item in enumerate(items[:count] or []):

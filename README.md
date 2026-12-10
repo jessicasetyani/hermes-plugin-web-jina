@@ -4,14 +4,53 @@ Makes Jina AI a first-class `web.backend` for Hermes Agent
 (`web_search` + `web_extract`). Built as a tested fallback/alternative
 to `web-you` — switch any time by changing one config line.
 
-- Search: `GET {search_base}/?q={query}&num={n}` (`Accept: application/json`)
+- Search: `GET {search_base}/search?q={query}&num={n}` (`Accept: application/json`)
 - Extract: `GET {reader_base}/{url}` (Bearer key) → markdown
 - Docs: <https://jina.ai/reader> (entry: <https://s.jina.ai/docs>, <https://r.jina.ai/docs>)
 
-Known traits (from the 22 Sep 2026 benchmark): search is slow
-(median ~4s, tail 26s) but thorough; every search request costs a fixed
-~10,000 tokens; Reader output is token-counted. The provider forwards
-`description` snippets only (not full per-hit content) to keep cost down.
+> The `?q=` form without a path (`{search_base}/?q=...`) is **not** a valid
+> s.jina.ai route — the OpenAPI exposes `/{q}` and `/search`. This provider
+> calls `/search`.
+
+Known traits (22 Sep 2026 benchmark, re-measured 10 Dec 2026): search is slow
+(2.6s – 22.8s observed for the same operator within one hour; median ~4s,
+tail 26s) but thorough; every search request bills from 10,000 tokens
+(measured 19.7k and 20.6k) and Reader output is token-counted. The provider
+forwards `description` snippets only (not the per-hit `content`, measured
+~40 KB/hit) to keep cost down.
+
+## v1.4.0 tuning (10 Dec 2026)
+
+Measured against the live API, not modelled:
+
+| Change | Measured effect |
+|---|---|
+| `extract()` fans out across URLs (bounded pool of 4) | 4 URLs: 13.6s → 9.3s cold, 13.6s → 5.0s warm (2.7×) |
+| Thin/challenge recovery: fresh re-fetch (`X-No-Cache`), then `X-Engine: browser` | iso.org/standard/27001: 454-char cached challenge → 8,733 chars on fresh fetch |
+| `blocked_by_bot_wall` classification (after the fresh re-fetch) | peraturan.bpk.go.id: reported as bot wall instead of "too thin" |
+| One keep-alive `httpx.Client` (was a new TLS handshake per call) | removed per-call connection setup |
+| `429` honours `Retry-After`; `5xx`/transport retry once with backoff + jitter | was: one blind `sleep(3)` on 429, no `5xx` retry |
+| Connect/read timeouts split (10s / 45–90s) | a dead route fails in ~10s instead of a flat 60s |
+| `X-Retain-Images: none` by default | fewer tokens; pass `retain_images=True` to keep images |
+| Per-search token log line (`Jina search tokens=… hits=…`) | token burn visible per call |
+
+Recovery ladder order matters: a Cloudflare challenge can be served from
+Jina's **cache** while the live page is fine, so the fresh re-fetch runs
+*before* a bot-wall verdict. Only a challenge that survives the fresh fetch
+is treated as a real wall — and then Jina is not retried again.
+
+## Limits worth knowing
+
+| Limit | Value |
+|---|---|
+| `s.jina.ai` (search) | 100 RPM (free-key tier) |
+| `r.jina.ai` (reader) | 500 RPM (free-key tier) |
+| New key balance | 10M tokens, one-time |
+| Search cost | ~20k tokens per call measured → ~500 searches per 10M |
+| Reader cost | counted on output length |
+
+Token balance, not RPM, is the real ceiling — check it in the Jina dashboard
+under API Key & Billing.
 
 ## Install
 
@@ -44,6 +83,12 @@ hermes config set web.backend jina   # or: you
 
 Takes effect on next session (restart gateway + dashboard on cloud).
 
+Pair it with `web.keyless_rescue: true` (Hermes default, off in some installs):
+a failed Jina call is then retried once on the keyless free-tier ring and the
+result is annotated with `rescued_from` / `backend_error`. Keep
+`web.keyless_fallback: false` when source provenance matters — the keyless ring
+otherwise picks the vendor for you when no backend is configured.
+
 ## Verify
 
 ```bash
@@ -57,8 +102,9 @@ hermes plugins doctor web-jina     # Windows (uses the manifest ID)
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `429` bursts | Search 100 RPM / Reader RPM limits | Built-in single retry; space out bulk calls |
-| `reader too thin` error | Page blocked / empty | Honest failure by design — fall back, don't blind-retry |
+| `429` bursts | Search 100 RPM / Reader 500 RPM | Built-in retry honours `Retry-After`; space out bulk calls |
+| `blocked_by_bot_wall` | Target serves a Cloudflare/anti-bot challenge even on a fresh fetch | Route that URL through a real browser (`browser_exec`), not Jina |
+| `reader too thin (N chars < 500)` | Genuinely short page after fresh fetch + browser engine | Honest failure by design — fall back, don't blind-retry |
 | `no registered web search provider 'jina'` | Stale session | New session; restart gateway + dashboard on cloud |
 
 ## Versioning
