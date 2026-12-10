@@ -39,6 +39,34 @@ Jina's **cache** while the live page is fine, so the fresh re-fetch runs
 *before* a bot-wall verdict. Only a challenge that survives the fresh fetch
 is treated as a real wall — and then Jina is not retried again.
 
+## Fallback chain (v1.5.0)
+
+```
+web_search / web_extract
+        |
+        v
+   Jina (primary)  --fails: 401/402/429/5xx/timeout, bot wall, too thin-->
+        |
+        v
+   You.com (`web-you` plugin, keyed)   <-- fallback #1, inside this provider
+        |  result annotated fallback_from=jina (+ jina_error on extract)
+        v
+   Hermes keyless ring (exa/parallel/firecrawl/keenable)  <-- fallback #2,
+        |  only when this provider returns the ORIGINAL Jina error
+        v
+   hard error
+```
+
+- The You.com rung requires the `web-you` plugin **enabled** and `YDC_API_KEY`
+  set; disable the plugin to remove the rung entirely.
+- Order matters: returning You.com's response means Hermes' own one-shot
+  keyless rescue does not fire. If You.com fails too, the original Jina error
+  is returned so the ring can still catch the call.
+- Verified 10 Dec 2026: with Jina forced unreachable, `web_search` returned
+  You.com hits tagged `fallback_from: jina`, and `web_extract` on a
+  Cloudflare-walled JDIH BPK page returned the actual statute text
+  (`metadata.fallback_from` + `metadata.jina_error`), 2.2s.
+
 ## Limits worth knowing
 
 | Limit | Value |
@@ -103,7 +131,7 @@ hermes plugins doctor web-jina     # Windows (uses the manifest ID)
 | Symptom | Cause | Fix |
 |---|---|---|
 | `429` bursts | Search 100 RPM / Reader 500 RPM | Built-in retry honours `Retry-After`; space out bulk calls |
-| `blocked_by_bot_wall` | Target serves a Cloudflare/anti-bot challenge even on a fresh fetch | Route that URL through a real browser (`browser_exec`), not Jina |
+| `blocked_by_bot_wall` | Target serves a Cloudflare/anti-bot challenge even on a fresh fetch | Rung #1 (You.com) usually rescues it; if both fail, route through a real browser (`browser_exec`) |
 | `reader too thin (N chars < 500)` | Genuinely short page after fresh fetch + browser engine | Honest failure by design — fall back, don't blind-retry |
 | `no registered web search provider 'jina'` | Stale session | New session; restart gateway + dashboard on cloud |
 

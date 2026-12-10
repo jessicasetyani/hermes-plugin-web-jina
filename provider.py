@@ -1,5 +1,13 @@
 """Jina (Search + Reader) web backend for Hermes — tuned build.
 
+v1.5.0 fallback chain (10 Dec 2026): Jina -> You.com (keyed, via the enabled
+`web-you` plugin) -> Hermes' own keyless ring. You.com is tried inside this
+provider so a Jina failure (401/402/429/5xx/timeout/bot-wall/thin) still returns
+content, annotated with `fallback_from` + `backend_error` (search) or
+`metadata.fallback_from` + `metadata.jina_error` (extract). When You.com also
+fails, the ORIGINAL Jina error is returned so Hermes' keyless rescue still runs.
+Disable the whole rung by disabling the `web-you` plugin.
+
 v1.4.0 tuning (measured 10 Dec 2026, real calls against the live key):
   * extract() fans out across URLs (bounded pool) — 13.6s -> 5.0s on 4 URLs.
   * one shared keep-alive httpx.Client instead of a fresh TLS handshake per call.
@@ -240,13 +248,37 @@ def _classify_error(status: int, body: str) -> str:
     if _looks_bot_walled(body):
         return (
             f"Jina blocked_by_bot_wall: target answered an anti-bot/Cloudflare challenge (HTTP {status}) "
-            f"— retrying Jina will not help; route through browser_exec instead. Body: {snippet[:160]}"
+            f"— retrying Jina immediately will not help; retry later or route through browser_exec. Body: {snippet[:160]}"
         )
     return f"Jina reader failed: HTTP {status} {snippet}".strip()
 
 
+_you_provider_cache: Optional[Any] = None
+
+
+def _you_provider() -> Optional[Any]:
+    """You.com provider (the `web-you` plugin) — fallback #1 when a Jina call fails.
+
+    Resolved through the search registry so it is the same instance Hermes uses,
+    and only when that plugin is enabled AND YDC_API_KEY is present. The keyless
+    ring stays below this in Hermes' own one-shot rescue.
+    """
+    global _you_provider_cache
+    if _you_provider_cache is not None:
+        return _you_provider_cache
+    try:
+        from agent.web_search_registry import get_provider
+
+        cand = get_provider("you")
+        _you_provider_cache = cand if (cand is not None and cand.is_available()) else None
+    except Exception as exc:  # plugin disabled or registry not ready
+        logger.debug("You.com fallback unavailable: %s", exc)
+        _you_provider_cache = None
+    return _you_provider_cache
+
+
 class JinaProvider(WebSearchProvider):
-    """Jina Search + Reader backend (v1.4.0 — tuned)."""
+    """Jina Search + Reader backend (v1.5.0 — tuned, You.com fallback #1)."""
 
     name = "jina"
 
@@ -262,6 +294,29 @@ class JinaProvider(WebSearchProvider):
     # --- search ---
 
     def search(self, query: str, limit: int = 5) -> Dict[str, Any]:
+        """Jina first; You.com (keyed) as fallback #1 when Jina fails this call."""
+        res = self._search_jina(query, limit)
+        if res.get("success"):
+            return res
+        you = _you_provider()
+        if you is None:
+            return res
+        try:
+            alt = you.search(query, limit)
+        except Exception as exc:  # noqa: BLE001 — fallback must never mask the original error
+            logger.warning("You.com fallback search failed: %s", exc)
+            return res
+        if not alt.get("success"):
+            return res  # original Jina error is the one worth showing
+        data = alt.setdefault("data", {})
+        data["fallback_from"] = "jina"
+        data["backend_error"] = (
+            f"Jina failed this call ({(res.get('error') or 'unknown error')[:200]}); result served by You.com"
+        )
+        logger.warning("web_search via you (jina failed: %s)", (res.get("error") or "")[:120])
+        return alt
+
+    def _search_jina(self, query: str, limit: int = 5) -> Dict[str, Any]:
         api_key = _api_key()
         if not api_key:
             return {"success": False, "error": _missing_key_error()}
@@ -307,6 +362,30 @@ class JinaProvider(WebSearchProvider):
         return resp.status_code, resp.text or ""
 
     def _extract_one(self, url: str, api_key: str, kw: Dict[str, Any]) -> Dict[str, Any]:
+        """Jina ladder first; You.com contents as fallback #1 for that URL."""
+        doc = self._extract_jina_one(url, api_key, kw)
+        if doc.get("content"):
+            return doc
+        you = _you_provider()
+        if you is None:
+            return doc
+        try:
+            alt = you.extract([url])
+        except Exception as exc:  # noqa: BLE001 — keep the Jina verdict when the fallback breaks
+            logger.warning("You.com fallback extract failed on %s: %s", url, exc)
+            return doc
+        if alt and alt[0].get("content"):
+            served = alt[0]
+            logger.warning("web_extract via you on %s (jina: %s)", url, (doc.get("error") or "")[:120])
+            if doc.get("error"):
+                served.setdefault("metadata", {})
+                if isinstance(served["metadata"], dict):
+                    served["metadata"]["fallback_from"] = "jina"
+                    served["metadata"]["jina_error"] = doc["error"][:300]
+            return served
+        return doc
+
+    def _extract_jina_one(self, url: str, api_key: str, kw: Dict[str, Any]) -> Dict[str, Any]:
         """Fetch one URL with the recovery ladder.
 
         Order matters: a Cloudflare challenge can come from Jina's *cache* while the
