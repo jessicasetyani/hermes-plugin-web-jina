@@ -1,6 +1,6 @@
 name: base-web-jina
-description: "Fleet pin for the Jina Search + Reader backend (web-jina 1.0.0, fallback to web-you)."
-version: 1.0.0
+description: "Fleet pin for the Jina Search + Reader backend (web-jina 1.4.0, fallback to web-you)."
+version: 1.1.0
 plugins:
   - repo: https://github.com/jessicasetyani/hermes-plugin-web-jina.git
-    ref: 51878d3a3d84234744a453006f5e5d0a5ec3076e
+    ref: 9b7adbb7ba2c939d6faa6a0eb65eebd6f81c406c
