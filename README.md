@@ -19,7 +19,22 @@ tail 26s) but thorough; every search request bills from 10,000 tokens
 forwards `description` snippets only (not the per-hit `content`, measured
 ~40 KB/hit) to keep cost down.
 
-## v1.4.0 tuning (10 Dec 2026)
+## v1.5.1 — multiplexed-gateway fix
+
+On a multiplexed gateway (one process serving several profiles), a
+`ThreadPoolExecutor` worker has **no profile secret scope bound**. `get_provider_env()`
+then raises `UnscopedSecretError` *before* its `.env` fallback is reached — which is how
+`_reader_base()` / `_search_base()` broke `web_extract` even though the key was set.
+
+- New `_optional_env(name, default)`: catches only the scoped-secret error and degrades to
+  the hardcoded default. Used for `JINA_SEARCH_BASE_URL` and `JINA_READER_BASE_URL` —
+  optional overrides must never fail a call.
+- `_api_key()` stays **strict**: a scoped miss on a credential still refuses, so a broken
+  key never silently turns into "no key configured".
+- The API-key lookup happens in the caller thread (scope intact) before the pool starts;
+  only the base-URL lookups run inside workers.
+
+## v1.5.0 tuning (10 Dec 2026)
 
 Measured against the live API, not modelled:
 

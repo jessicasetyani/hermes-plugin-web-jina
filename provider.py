@@ -104,12 +104,39 @@ _BOT_WALL_MARKERS = (
 )
 
 
+try:  # scoped-secret gate: in a multiplexed gateway, worker threads lose the profile scope
+    from agent.secret_scope import UnscopedSecretError as _UnscopedSecretError
+except Exception:  # older builds without the scoped gate — stay permissive
+    _UnscopedSecretError = Exception  # type: ignore[assignment,misc]
+
+_OPTIONAL_ENV_ERRORS: "tuple[type[BaseException], ...]" = (
+    _UnscopedSecretError if isinstance(_UnscopedSecretError, type) else Exception,
+)
+
+
+def _optional_env(name: str, default: str) -> str:
+    """Optional override lookup that never raises.
+
+    `get_provider_env` consults the profile secret scope first. In a multiplexed
+    gateway a ThreadPoolExecutor worker has no scope bound, so it raises
+    UnscopedSecretError *before* the .env fallback is reached. A base-URL override
+    is optional by definition: a scoped miss must degrade to the built-in default,
+    not fail the extract. Credentials stay strict — see _api_key().
+    """
+    try:
+        val = (get_provider_env(name) or "").strip()
+    except _OPTIONAL_ENV_ERRORS as exc:
+        logger.debug("optional env %s unavailable (%s); using default", name, type(exc).__name__)
+        return default
+    return val or default
+
+
 def _search_base() -> str:
-    return (get_provider_env("JINA_SEARCH_BASE_URL") or _DEFAULT_SEARCH_BASE).rstrip("/")
+    return _optional_env("JINA_SEARCH_BASE_URL", _DEFAULT_SEARCH_BASE).rstrip("/")
 
 
 def _reader_base() -> str:
-    return (get_provider_env("JINA_READER_BASE_URL") or _DEFAULT_READER_BASE).rstrip("/")
+    return _optional_env("JINA_READER_BASE_URL", _DEFAULT_READER_BASE).rstrip("/")
 
 
 def _api_key() -> str:
